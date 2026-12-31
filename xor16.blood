@@ -1,0 +1,160 @@
+/// `Xor16` static approximate membership filter (16-bit fingerprints, <0.002% FPR, ~19.68 bits/key).
+///
+/// Implements Algorithms 3 and 4 from Graf & Lemire, "Xor Filters: Faster and Smaller Than Bloom
+/// and Cuckoo Filters" (JEA 2020), matching `xorf 0.13.0` bit-for-bit.
+namespace xorf
+
+/// Static 16-bit Xor filter (~19.68 bits per key, <0.002% false-positive rate, 0% false negatives).
+pub struct Xor16 {
+    priv seed_val: u64,
+    priv block_len: u64,
+    priv fps: Vec<u16>,
+}
+
+impl Filter for Xor16 {
+    @inline
+    fn contains_digest(f: Self, digest: u64) -> bool {
+        Xor16.contains_digest(f, digest)
+    }
+
+    @inline
+    fn len(f: Self) -> u64 {
+        f.fps.len()
+    }
+
+    @inline
+    fn is_empty(f: Self) -> bool {
+        f.fps.is_empty()
+    }
+}
+
+/// Constructs an `Xor16` filter from distinct 64-bit digests using `xorf 0.13.0`'s default
+/// deterministic seed sequence (`rng = 1`).
+pub fn Xor16.from_digests(digests: [u64]) -> Xor16 fails { XorfError } {
+    Xor16.try_from_digests_with_seed(digests, DEFAULT_SEED_STATE)?
+}
+
+/// Constructs an `Xor16` filter from distinct 64-bit digests starting from an explicit
+/// SplitMix64 RNG state (`initial_seed`).
+pub fn Xor16.try_from_digests_with_seed(digests: [u64], initial_seed: u64) -> Xor16 fails { XorfError } {
+    Xor16.try_from_digests_with_limit(digests, initial_seed, DEFAULT_MAX_ITERATIONS)?
+}
+
+/// Constructs an `Xor16` filter from distinct 64-bit digests with explicit initial RNG state
+/// and maximum retry iteration limit.
+pub fn Xor16.try_from_digests_with_limit(digests: [u64], initial_seed: u64, max_iters: u64) -> Xor16 fails { XorfError } {
+    let plan: XorPeelPlan = xor_build_plan(digests, initial_seed, max_iters)?
+    let block_length: u64 = plan.block_length
+    let capacity: u64 = block_length * 3u64
+    let fps: Vec<u16> = Vec.filled<u16>(capacity, 0u16)
+
+    let i: u64 = plan.stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ki: XorKeyIndex = plan.stack[i]
+        let fp: u16 = fingerprint(ki.hash).to_u16()
+        let p0: u64 = xor_h0(ki.hash, block_length)
+        let p1: u64 = xor_h1(ki.hash, block_length) + block_length
+        let p2: u64 = xor_h2(ki.hash, block_length) + 2u64 * block_length
+        fps[ki.index] = fp ^ fps[p0] ^ fps[p1] ^ fps[p2]
+    }
+
+    Xor16 { seed_val: plan.seed, block_len: block_length, fps: fps }
+}
+
+/// Sorts and deduplicates `digests` before constructing an `Xor16` filter.
+pub fn Xor16.from_digests_dedup(digests: [u64]) -> Xor16 fails { XorfError } {
+    let unique: Vec<u64> = dedup_digests(digests)
+    Xor16.from_digests(unique.view_of())?
+}
+
+/// Constructs an `Xor16` filter from validated raw components (used by the binary codec).
+pub fn Xor16.from_parts(seed: u64, block_length: u64, move fingerprints: Vec<u16>) -> Xor16 fails { XorfError } {
+    if block_length == 0u64 || block_length > MAX_XOR_BLOCK_LENGTH {
+        fail XorfError.InvalidDescriptor
+    }
+    if fingerprints.len() != block_length * 3u64 {
+        fail XorfError.InvalidDescriptor
+    }
+    Xor16 { seed_val: seed, block_len: block_length, fps: fingerprints }
+}
+
+/// Probes whether `digest` is probably in the filter (0 heap allocations, 0% false negatives).
+@inline
+pub fn Xor16.contains_digest(f: Xor16, digest: u64) -> bool {
+    let h: u64 = mixsplit(digest, f.seed_val)
+    let fp: u16 = fingerprint(h).to_u16()
+    let bl: u64 = f.block_len
+    let p0: u64 = xor_h0(h, bl)
+    let p1: u64 = xor_h1(h, bl) + bl
+    let p2: u64 = xor_h2(h, bl) + 2u64 * bl
+    fp == (f.fps[p0] ^ f.fps[p1] ^ f.fps[p2])
+}
+
+/// Alias for `contains_digest` matching `xorf`'s `Filter::contains`.
+@inline
+pub fn Xor16.contains(f: Xor16, digest: u64) -> bool {
+    f.contains_digest(digest)
+}
+
+/// Hashes `data` with deterministic SipHash-2-4 and probes the filter (0 heap allocations).
+@inline
+pub fn Xor16.contains_bytes(f: Xor16, data: [u8]) -> bool {
+    f.contains_digest(hash_bytes(data))
+}
+
+/// Probes every digest in `digests`, writing each result into `out` and returning the match count.
+/// Strictly zero heap allocations.
+pub fn Xor16.contains_many(f: Xor16, digests: [u64], mut out: [bool]) -> u64 {
+    let n: u64 = std.num.min(digests.len(), out.len())
+    let hits: u64 = 0u64
+    for i in 0u64..n {
+        let hit: bool = f.contains_digest(digests[i])
+        out[i] = hit
+        if hit {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+/// Counts matching digests in `digests` with zero heap allocations.
+pub fn Xor16.count_digests(f: Xor16, digests: [u64]) -> u64 {
+    let hits: u64 = 0u64
+    for i in 0u64..digests.len() {
+        if f.contains_digest(digests[i]) {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+/// Returns the number of fingerprint entries (`3 * block_length`).
+@inline
+pub fn Xor16.len(f: Xor16) -> u64 {
+    f.fps.len()
+}
+
+/// Returns `true` if the filter has zero fingerprint entries.
+@inline
+pub fn Xor16.is_empty(f: Xor16) -> bool {
+    f.fps.is_empty()
+}
+
+/// Returns the winning hash seed chosen during construction.
+@inline
+pub fn Xor16.seed(f: Xor16) -> u64 {
+    f.seed_val
+}
+
+/// Returns the length of each of the 3 blocks (`len() / 3`).
+@inline
+pub fn Xor16.block_length(f: Xor16) -> u64 {
+    f.block_len
+}
+
+/// Returns a read-only view of the underlying 16-bit fingerprints.
+@inline
+pub fn Xor16.fingerprints(f: Xor16) -> [u16] {
+    f.fps.view_of()
+}

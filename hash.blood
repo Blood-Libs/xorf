@@ -1,0 +1,253 @@
+/// Hash primitives, errors, `Filter` trait, and deduplication utilities for `xorf`.
+///
+/// All hashing and mixing formulas match `xorf 0.13.0` bit-for-bit:
+/// - `splitmix64` (Sebastiano Vigna SplitMix64 PRNG for deterministic seed progression)
+/// - `murmur64` / `mix64` (MurmurHash3 64-bit finalizer avalanche)
+/// - `mixsplit` / `mix` (`murmur64(key.wrapping_add(seed))`)
+/// - `rotl64`, `reduce` (32-bit fast-range), `reduce64` (128-bit `std.u64.mul_hi`), `fingerprint`
+namespace xorf
+
+/// Default initial SplitMix64 RNG state matching `xorf 0.13.0` (`rng = 1`).
+pub const DEFAULT_SEED_STATE: u64 = 1u64
+
+/// Default maximum peeling iterations before failing filter construction (`1,000`).
+pub const DEFAULT_MAX_ITERATIONS: u64 = 1_000u64
+
+/// Errors returned by filter construction, serialization, and deserialization.
+@derive(Copy, std.Eq, std.Show)
+pub enum XorfError {
+    /// Peeling hypergraph construction did not converge within the iteration limit
+    /// (usually caused by duplicate keys in the input slice).
+    ConstructionFailed,
+    /// Input key slice exceeds the structural size limits of the filter.
+    TooManyKeys,
+    /// Binary payload has an invalid magic header, version, filter tag, or byte length.
+    InvalidFormat,
+    /// Deserialized filter metadata violates structural invariants (e.g. non-power-of-two
+    /// segment length, mismatched mask, or inconsistent fingerprint array length).
+    InvalidDescriptor,
+    /// Caller-supplied output buffer is smaller than the serialized payload length.
+    BufferTooSmall,
+}
+
+/// Common interface implemented by `Xor8`, `Xor16`, `BinaryFuse8`, and `BinaryFuse16`.
+pub trait Filter {
+    /// Returns `true` if the filter probably contains `digest` (0% false negatives).
+    fn contains_digest(f: Self, digest: u64) -> bool;
+
+    /// Returns the number of fingerprint entries stored in the filter.
+    fn len(f: Self) -> u64;
+
+    /// Returns `true` if the filter holds zero fingerprint entries.
+    fn is_empty(f: Self) -> bool;
+}
+
+/// Returns `true` iff every digest in `digests` is reported present by `filter`.
+@inline
+pub fn contains_all<F: Filter>(filter: F, digests: [u64]) -> bool {
+    for i in 0u64..digests.len() {
+        if !filter.contains_digest(digests[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Counts how many digests in `digests` are reported present by `filter`.
+@inline
+pub fn count_present<F: Filter>(filter: F, digests: [u64]) -> u64 {
+    let hits: u64 = 0u64
+    for i in 0u64..digests.len() {
+        if filter.contains_digest(digests[i]) {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+/// Hashes `data` with `hash_bytes` and probes `filter` with zero heap allocations.
+@inline
+pub fn contains_bytes_with<F: Filter>(filter: F, data: [u8]) -> bool {
+    filter.contains_digest(hash_bytes(data))
+}
+
+/// Advances a SplitMix64 PRNG state and returns the next mixed 64-bit output.
+/// Matches `xorf 0.13.0`'s `splitmix64(&mut seed)` bit-for-bit.
+@inline
+@overflow(wrap)
+pub fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// MurmurHash3 64-bit finalization mix (`fmix64`), matching `xorf 0.13.0`'s `murmur3::mix64`.
+@inline
+@overflow(wrap)
+pub fn murmur64(h: u64) -> u64 {
+    let k: u64 = h
+    k = k ^ (k >> 33u64)
+    k = k * 0xff51_afd7_ed55_8ccdu64
+    k = k ^ (k >> 33u64)
+    k = k * 0xc4ce_b9fe_1a85_ec53u64
+    k ^ (k >> 33u64)
+}
+
+/// Alias for `murmur64`, matching `xorf`'s `murmur3::mix64` name.
+@inline
+pub fn mix64(h: u64) -> u64 {
+    murmur64(h)
+}
+
+/// Mixes a 64-bit key with a 64-bit filter seed (`murmur64(key.wrapping_add(seed))`).
+/// Matches `xorf 0.13.0`'s `prelude::mix(key, seed)` bit-for-bit.
+@inline
+@overflow(wrap)
+pub fn mixsplit(key: u64, seed: u64) -> u64 {
+    murmur64(key + seed)
+}
+
+/// Alias for `mixsplit`, matching `xorf`'s `prelude::mix` name.
+@inline
+pub fn mix(key: u64, seed: u64) -> u64 {
+    mixsplit(key, seed)
+}
+
+/// Rotates a 64-bit value left by `c` bits (taken modulo 64).
+@inline
+pub fn rotl64(n: u64, c: u64) -> u64 {
+    n.rotate_left(c)
+}
+
+/// Lemire fast-range reduction mapping a 32-bit hash into `[0, n)`.
+/// Matches `xorf 0.13.0`'s `reduce!(hash on interval n)` bit-for-bit.
+@inline
+pub fn reduce(hash: u32, n: u32) -> u32 {
+    ((hash.to_u64() * n.to_u64()) >> 32u64).to_u32()
+}
+
+/// Lemire 128-bit fast-range reduction mapping a 64-bit hash into `[0, n)` via `std.u64.mul_hi`.
+/// Matches `xorf 0.13.0`'s `((hash as u128 * n as u128) >> 64) as u64` bit-for-bit.
+@inline
+pub fn reduce64(hash: u64, n: u64) -> u64 {
+    std.u64.mul_hi(hash, n)
+}
+
+/// Computes the folded 64-bit fingerprint (`hash ^ (hash >> 32)`).
+/// Matches `xorf 0.13.0`'s `fingerprint!(hash)` macro bit-for-bit.
+@inline
+pub fn fingerprint(hash: u64) -> u64 {
+    hash ^ (hash >> 32u64)
+}
+
+/// Computes the block-local index for Xor filter block `0`, `1`, or `2` (`rot = 0, 21, 42`).
+@inline
+priv fn xor_h0(hash: u64, block_length: u64) -> u64 {
+    let rot: u64 = hash.to_u32().to_u64()
+    (rot * block_length) >> 32u64
+}
+
+@inline
+priv fn xor_h1(hash: u64, block_length: u64) -> u64 {
+    let rot: u64 = hash.rotate_left(21u64).to_u32().to_u64()
+    (rot * block_length) >> 32u64
+}
+
+@inline
+priv fn xor_h2(hash: u64, block_length: u64) -> u64 {
+    let rot: u64 = hash.rotate_left(42u64).to_u32().to_u64()
+    (rot * block_length) >> 32u64
+}
+
+/// One SipRound permutation on the 4-lane SipHash state.
+@inline
+@overflow(wrap)
+priv fn sip_round(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) {
+    v0 = v0 + v1
+    v1 = v1.rotate_left(13u64) ^ v0
+    v0 = v0.rotate_left(32u64)
+    v2 = v2 + v3
+    v3 = v3.rotate_left(16u64) ^ v2
+    v0 = v0 + v3
+    v3 = v3.rotate_left(21u64) ^ v0
+    v2 = v2 + v1
+    v1 = v1.rotate_left(17u64) ^ v2
+    v2 = v2.rotate_left(32u64)
+}
+
+/// Deterministic zero-allocation SipHash-2-4 digest of an arbitrary byte slice with explicit keys.
+@overflow(wrap)
+pub fn hash_bytes_with_keys(data: [u8], k0: u64, k1: u64) -> u64 {
+    let v0: u64 = 0x736f_6d65_7073_6575u64 ^ k0
+    let v1: u64 = 0x646f_7261_6e64_6f6du64 ^ k1
+    let v2: u64 = 0x6c79_6765_6e65_7261u64 ^ k0
+    let v3: u64 = 0x7465_6462_7974_6573u64 ^ k1
+
+    let len: u64 = data.len()
+    let full_end: u64 = len & (0xffff_ffff_ffff_fff8u64)
+    let i: u64 = 0u64
+    while i < full_end {
+        let m: u64 = std.bytes.load_u64_le(data, i)
+        v3 = v3 ^ m
+        sip_round(mut v0, mut v1, mut v2, mut v3)
+        sip_round(mut v0, mut v1, mut v2, mut v3)
+        v0 = v0 ^ m
+        i += 8u64
+    }
+
+    let b: u64 = (len & 0xffu64) << 56u64
+    let rem: u64 = len - full_end
+    if rem >= 7u64 { b = b | (data[full_end + 6u64].to_u64() << 48u64) }
+    if rem >= 6u64 { b = b | (data[full_end + 5u64].to_u64() << 40u64) }
+    if rem >= 5u64 { b = b | (data[full_end + 4u64].to_u64() << 32u64) }
+    if rem >= 4u64 { b = b | (data[full_end + 3u64].to_u64() << 24u64) }
+    if rem >= 3u64 { b = b | (data[full_end + 2u64].to_u64() << 16u64) }
+    if rem >= 2u64 { b = b | (data[full_end + 1u64].to_u64() << 8u64) }
+    if rem >= 1u64 { b = b | data[full_end].to_u64() }
+
+    v3 = v3 ^ b
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    v0 = v0 ^ b
+
+    v2 = v2 ^ 0xffu64
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// Deterministic zero-allocation SipHash-2-4 digest (keys `0, 0`) of a byte slice.
+@inline
+pub fn hash_bytes(data: [u8]) -> u64 {
+    hash_bytes_with_keys(data, 0u64, 0u64)
+}
+
+/// Returns a sorted deduplicated copy of `digests` suitable for constructing any filter
+/// when the input may contain duplicate keys.
+pub fn dedup_digests(digests: [u64]) -> Vec<u64> {
+    let n: u64 = digests.len()
+    if n == 0u64 {
+        return Vec.new<u64>()
+    }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        sorted.push(digests[i])
+    }
+    sorted.sort()
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    let prev: u64 = sorted[0u64]
+    out.push(prev)
+    for i in 1u64..n {
+        let cur: u64 = sorted[i]
+        if cur != prev {
+            out.push(cur)
+            prev = cur
+        }
+    }
+    out
+}

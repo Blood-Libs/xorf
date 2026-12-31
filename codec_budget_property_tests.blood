@@ -1,0 +1,379 @@
+/// Binary codec round-trip & malformed rejection tests, `@budget(max_heap_allocs: 0)` proofs
+/// for every hot lookup/serialization path, and `std.Tape` property/fuzz tests.
+namespace xorf
+
+priv fn prop_gen_keys(count: u64, init_state: u64) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(count)
+    let st: u64 = init_state
+    for _ in 0u64..count {
+        keys.push(splitmix64(mut st))
+    }
+    keys
+}
+
+@inline
+@overflow(wrap)
+priv fn kat_fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x0100_0000_01b3u64
+}
+
+test "bit-exact parity against xorf 0.13.0 reference fingerprint checksums" {
+    let keys: Vec<u64> = prop_gen_keys(128u64, 0x1234u64)
+    let fnv0: u64 = 0xcbf2_9ce4_8422_2325u64
+
+    let x8: Xor8 = Xor8.from_digests(keys.view_of())?
+    let x8_cs: u64 = kat_fnv_mix(kat_fnv_mix(fnv0, x8.seed()), x8.block_length())
+    let x8_fps: [u8] = x8.fingerprints()
+    for i in 0u64..x8_fps.len() {
+        x8_cs = kat_fnv_mix(x8_cs, x8_fps[i].to_u64())
+    }
+    assert x8.seed() == 0x910a_2dec_8902_5cc1u64
+    assert x8.block_length() == 63u64
+    assert x8_cs == 0x7a3e_e727_fae9_9ae2u64
+
+    let x16: Xor16 = Xor16.from_digests(keys.view_of())?
+    let x16_cs: u64 = kat_fnv_mix(kat_fnv_mix(fnv0, x16.seed()), x16.block_length())
+    let x16_fps: [u16] = x16.fingerprints()
+    for i in 0u64..x16_fps.len() {
+        x16_cs = kat_fnv_mix(x16_cs, x16_fps[i].to_u64())
+    }
+    assert x16_cs == 0x3d5b_75d3_d82b_78e2u64
+
+    let bf8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+    let bf8_cs: u64 = kat_fnv_mix(
+        kat_fnv_mix(kat_fnv_mix(fnv0, bf8.seed()), bf8.segment_length().to_u64()),
+        bf8.segment_count_length().to_u64(),
+    )
+    let bf8_fps: [u8] = bf8.fingerprints()
+    for i in 0u64..bf8_fps.len() {
+        bf8_cs = kat_fnv_mix(bf8_cs, bf8_fps[i].to_u64())
+    }
+    assert bf8.seed() == 0x910a_2dec_8902_5cc1u64
+    assert bf8.segment_length() == 64u32
+    assert bf8.segment_count_length() == 128u32
+    assert bf8_cs == 0x808e_9615_ff5d_0128u64
+
+    let bf16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys.view_of())?
+    let bf16_cs: u64 = kat_fnv_mix(
+        kat_fnv_mix(kat_fnv_mix(fnv0, bf16.seed()), bf16.segment_length().to_u64()),
+        bf16.segment_count_length().to_u64(),
+    )
+    let bf16_fps: [u16] = bf16.fingerprints()
+    for i in 0u64..bf16_fps.len() {
+        bf16_cs = kat_fnv_mix(bf16_cs, bf16_fps[i].to_u64())
+    }
+    assert bf16_cs == 0x50ff_fbd4_603e_3628u64
+}
+
+test "codec round-trip preserves metadata, fingerprints, and probe outcomes for all 4 filters" {
+    let sizes: [u64; 3] = [0u64, 1u64, 400u64]
+    let probes: Vec<u64> = prop_gen_keys(500u64, 0xaaaa_bbbbu64)
+
+    for s_idx in 0u64..sizes.len() {
+        let n: u64 = sizes[s_idx]
+        let keys: Vec<u64> = prop_gen_keys(n, 0x4444_0000u64 + n)
+
+        // Xor8
+        let x8: Xor8 = Xor8.from_digests(keys.view_of())?
+        let x8_bytes: Vec<u8> = x8.to_bytes()
+        assert x8_bytes.len() == x8.serialized_len()
+        let x8_rt: Xor8 = Xor8.from_bytes(x8_bytes.view_of())?
+        assert x8_rt.seed() == x8.seed()
+        assert x8_rt.block_length() == x8.block_length()
+        assert x8_rt.len() == x8.len()
+        for i in 0u64..keys.len() {
+            assert x8_rt.contains_digest(keys[i])
+        }
+        for i in 0u64..probes.len() {
+            assert x8_rt.contains_digest(probes[i]) == x8.contains_digest(probes[i])
+        }
+
+        // Xor16
+        let x16: Xor16 = Xor16.from_digests(keys.view_of())?
+        let x16_bytes: Vec<u8> = x16.to_bytes()
+        assert x16_bytes.len() == x16.serialized_len()
+        let x16_rt: Xor16 = Xor16.from_bytes(x16_bytes.view_of())?
+        assert x16_rt.seed() == x16.seed()
+        assert x16_rt.block_length() == x16.block_length()
+        assert x16_rt.len() == x16.len()
+        for i in 0u64..keys.len() {
+            assert x16_rt.contains_digest(keys[i])
+        }
+        for i in 0u64..probes.len() {
+            assert x16_rt.contains_digest(probes[i]) == x16.contains_digest(probes[i])
+        }
+
+        // BinaryFuse8
+        let bf8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+        let bf8_bytes: Vec<u8> = bf8.to_bytes()
+        assert bf8_bytes.len() == bf8.serialized_len()
+        let bf8_rt: BinaryFuse8 = BinaryFuse8.from_bytes(bf8_bytes.view_of())?
+        assert bf8_rt.descriptor() == bf8.descriptor()
+        assert bf8_rt.len() == bf8.len()
+        for i in 0u64..keys.len() {
+            assert bf8_rt.contains_digest(keys[i])
+        }
+        for i in 0u64..probes.len() {
+            assert bf8_rt.contains_digest(probes[i]) == bf8.contains_digest(probes[i])
+        }
+
+        // BinaryFuse16
+        let bf16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys.view_of())?
+        let bf16_bytes: Vec<u8> = bf16.to_bytes()
+        assert bf16_bytes.len() == bf16.serialized_len()
+        let bf16_rt: BinaryFuse16 = BinaryFuse16.from_bytes(bf16_bytes.view_of())?
+        assert bf16_rt.descriptor() == bf16.descriptor()
+        assert bf16_rt.len() == bf16.len()
+        for i in 0u64..keys.len() {
+            assert bf16_rt.contains_digest(keys[i])
+        }
+        for i in 0u64..probes.len() {
+            assert bf16_rt.contains_digest(probes[i]) == bf16.contains_digest(probes[i])
+        }
+    }
+}
+
+test "codec rejects malformed headers, cross-kind tags, truncation, trailing bytes, and bad descriptors" {
+    let keys: Vec<u64> = prop_gen_keys(32u64, 0x9001u64)
+    let x8: Xor8 = Xor8.from_digests(keys.view_of())?
+    let bf8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+    let x8_raw: Vec<u8> = x8.to_bytes()
+    let bf8_raw: Vec<u8> = bf8.to_bytes()
+
+    // Empty & short buffers
+    let empty: [u8; 0] = []
+    assert (try Xor8.from_bytes(empty)) is .Err(XorfError.InvalidFormat)
+    assert (try Xor16.from_bytes(empty)) is .Err(XorfError.InvalidFormat)
+    assert (try BinaryFuse8.from_bytes(empty)) is .Err(XorfError.InvalidFormat)
+    assert (try BinaryFuse16.from_bytes(empty)) is .Err(XorfError.InvalidFormat)
+
+    // Cross-kind rejection
+    assert (try Xor16.from_bytes(x8_raw.view_of())) is .Err(XorfError.InvalidFormat)
+    assert (try BinaryFuse8.from_bytes(x8_raw.view_of())) is .Err(XorfError.InvalidFormat)
+    assert (try Xor8.from_bytes(bf8_raw.view_of())) is .Err(XorfError.InvalidFormat)
+    assert (try BinaryFuse16.from_bytes(bf8_raw.view_of())) is .Err(XorfError.InvalidFormat)
+
+    // Truncation & trailing garbage
+    assert (try Xor8.from_bytes(x8_raw.view_of()[0u64..x8_raw.len() - 1u64])) is .Err(XorfError.InvalidFormat)
+    let with_extra: Vec<u8> = x8_raw.clone()
+    with_extra.push(0u8)
+    assert (try Xor8.from_bytes(with_extra.view_of())) is .Err(XorfError.InvalidFormat)
+
+    // Corrupt magic, version, reserved byte
+    let bad_magic: Vec<u8> = x8_raw.clone()
+    bad_magic[0u64] = 0u8
+    assert (try Xor8.from_bytes(bad_magic.view_of())) is .Err(XorfError.InvalidFormat)
+
+    let bad_ver: Vec<u8> = x8_raw.clone()
+    bad_ver[4u64] = 99u8
+    assert (try Xor8.from_bytes(bad_ver.view_of())) is .Err(XorfError.InvalidFormat)
+
+    let bad_res: Vec<u8> = x8_raw.clone()
+    bad_res[6u64] = 1u8
+    assert (try Xor8.from_bytes(bad_res.view_of())) is .Err(XorfError.InvalidFormat)
+
+    // Zero block_length in Xor8
+    let zero_bl: Vec<u8> = x8_raw.clone()
+    for i in 16u64..24u64 {
+        zero_bl[i] = 0u8
+    }
+    assert (try Xor8.from_bytes(zero_bl.view_of())) is .Err(XorfError.InvalidDescriptor)
+
+    // Non-power-of-two segment_length in BinaryFuse8
+    let bad_sl: Vec<u8> = bf8_raw.clone()
+    bad_sl.put_u32_le(16u64, 6u32)
+    bad_sl.put_u32_le(20u64, 5u32)
+    assert (try BinaryFuse8.from_bytes(bad_sl.view_of())) is .Err(XorfError.InvalidDescriptor)
+
+    // Mismatched segment_length_mask
+    let bad_mask: Vec<u8> = bf8_raw.clone()
+    bad_mask.put_u32_le(20u64, 0u32)
+    assert (try BinaryFuse8.from_bytes(bad_mask.view_of())) is .Err(XorfError.InvalidDescriptor)
+
+    // Mismatched fp_len field
+    let bad_fplen: Vec<u8> = bf8_raw.clone()
+    bad_fplen.put_u32_le(28u64, 9999u32)
+    assert (try BinaryFuse8.from_bytes(bad_fplen.view_of())) is .Err(XorfError.InvalidDescriptor)
+
+    // BufferTooSmall on to_bytes_into
+    let tiny: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert (try x8.to_bytes_into(mut tiny)) is .Err(XorfError.BufferTooSmall)
+    assert (try bf8.to_bytes_into(mut tiny)) is .Err(XorfError.BufferTooSmall)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(
+    x8: Xor8,
+    x16: Xor16,
+    bf8: BinaryFuse8,
+    bf16: BinaryFuse16,
+    digests: [u64],
+    msg: [u8],
+    mut hits_out: [bool],
+    mut ser_x8: [u8],
+    mut ser_x16: [u8],
+    mut ser_bf8: [u8],
+    mut ser_bf16: [u8],
+    mut dma_out: [u8],
+) -> bool fails { XorfError } {
+    let ok1: bool = x8.contains_digest(digests[0u64])
+        && x16.contains_digest(digests[0u64])
+        && bf8.contains_digest(digests[0u64])
+        && bf16.contains_digest(digests[0u64])
+
+    let ok2: bool = x8.contains_bytes(msg)
+        && x16.contains_bytes(msg)
+        && bf8.contains_bytes(msg)
+        && bf16.contains_bytes(msg)
+
+    let c_x8: u64 = x8.contains_many(digests, mut hits_out)
+    let c_x16: u64 = x16.contains_many(digests, mut hits_out)
+    let c_bf8: u64 = bf8.contains_many(digests, mut hits_out)
+    let c_bf16: u64 = bf16.contains_many(digests, mut hits_out)
+    let c_trait: u64 = count_present(bf8, digests)
+    let all_ok: bool = contains_all(x8, digests) && contains_all(bf16, digests)
+
+    let n_x8: u64 = x8.to_bytes_into(mut ser_x8)?
+    let n_x16: u64 = x16.to_bytes_into(mut ser_x16)?
+    let n_bf8: u64 = bf8.to_bytes_into(mut ser_bf8)?
+    let n_bf16: u64 = bf16.to_bytes_into(mut ser_bf16)?
+    let n_dma: u64 = bf8.dma_copy_descriptor_to(mut dma_out)?
+
+    let n: u64 = digests.len()
+    ok1 && ok2 && all_ok
+        && c_x8 == n && c_x16 == n && c_bf8 == n && c_bf16 == n && c_trait == n
+        && n_x8 == x8.serialized_len()
+        && n_x16 == x16.serialized_len()
+        && n_bf8 == bf8.serialized_len()
+        && n_bf16 == bf16.serialized_len()
+        && n_dma == DESCRIPTOR_DMA_LEN
+}
+
+test "budget: all 4 filters contains_digest, contains_bytes, contains_many, and to_bytes_into allocate 0 bytes" {
+    let msg: [u8; 8] = [110u8, 101u8, 114u8, 100u8, 120u8, 111u8, 114u8, 102u8]
+    let digests: Vec<u64> = prop_gen_keys(63u64, 0x7777u64)
+    digests.push(hash_bytes(msg))
+
+    let x8: Xor8 = Xor8.from_digests(digests.view_of())?
+    let x16: Xor16 = Xor16.from_digests(digests.view_of())?
+    let bf8: BinaryFuse8 = BinaryFuse8.try_from_digests(digests.view_of())?
+    let bf16: BinaryFuse16 = BinaryFuse16.try_from_digests(digests.view_of())?
+
+    let len_x8: u64 = x8.serialized_len()
+    let len_x16: u64 = x16.serialized_len()
+    let len_bf8: u64 = bf8.serialized_len()
+    let len_bf16: u64 = bf16.serialized_len()
+
+    let hits_out: Vec<bool> = Vec.filled<bool>(64u64, false)
+    let ser_x8: Vec<u8> = Vec.filled<u8>(len_x8, 0u8)
+    let ser_x16: Vec<u8> = Vec.filled<u8>(len_x16, 0u8)
+    let ser_bf8: Vec<u8> = Vec.filled<u8>(len_bf8, 0u8)
+    let ser_bf16: Vec<u8> = Vec.filled<u8>(len_bf16, 0u8)
+    let dma_out: Vec<u8> = Vec.filled<u8>(DESCRIPTOR_DMA_LEN, 0u8)
+
+    assert zero_alloc_hot_paths(
+        x8,
+        x16,
+        bf8,
+        bf16,
+        digests.view_of(),
+        msg,
+        mut hits_out.slice_mut(0u64, 64u64),
+        mut ser_x8.slice_mut(0u64, len_x8),
+        mut ser_x16.slice_mut(0u64, len_x16),
+        mut ser_bf8.slice_mut(0u64, len_bf8),
+        mut ser_bf16.slice_mut(0u64, len_bf16),
+        mut dma_out.slice_mut(0u64, DESCRIPTOR_DMA_LEN),
+    )?
+}
+
+test "property: 0% false negatives and codec equivalence across random key sets 0..512" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(513u64)
+    let raw: Vec<u64> = Vec.with_capacity<u64>(n)
+    let st: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    for _ in 0u64..n {
+        let step: u64 = t.pick(17u64) + 1u64
+        st = st.wrapping_add(step)
+        raw.push(splitmix64(mut st))
+    }
+    let keys: Vec<u64> = dedup_digests(raw.view_of())
+
+    let x8: Xor8 = Xor8.from_digests(keys.view_of())?
+    let x16: Xor16 = Xor16.from_digests(keys.view_of())?
+    let bf8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+    let bf16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys.view_of())?
+
+    assert contains_all(x8, keys.view_of())
+    assert contains_all(x16, keys.view_of())
+    assert contains_all(bf8, keys.view_of())
+    assert contains_all(bf16, keys.view_of())
+
+    // Round-trip serialization equivalence
+    let x8_rt: Xor8 = Xor8.from_bytes(x8.to_bytes().view_of())?
+    let x16_rt: Xor16 = Xor16.from_bytes(x16.to_bytes().view_of())?
+    let bf8_rt: BinaryFuse8 = BinaryFuse8.from_bytes(bf8.to_bytes().view_of())?
+    let bf16_rt: BinaryFuse16 = BinaryFuse16.from_bytes(bf16.to_bytes().view_of())?
+
+    assert contains_all(x8_rt, keys.view_of())
+    assert contains_all(x16_rt, keys.view_of())
+    assert contains_all(bf8_rt, keys.view_of())
+    assert contains_all(bf16_rt, keys.view_of())
+
+    // Absent probes agree exactly before and after serialization
+    for _ in 0u64..32u64 {
+        let q: u64 = splitmix64(mut st)
+        assert x8_rt.contains_digest(q) == x8.contains_digest(q)
+        assert x16_rt.contains_digest(q) == x16.contains_digest(q)
+        assert bf8_rt.contains_digest(q) == bf8.contains_digest(q)
+        assert bf16_rt.contains_digest(q) == bf16.contains_digest(q)
+    }
+}
+
+test "property: malformed arbitrary codec bytes never trap across all 4 decoders" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let mode: u64 = t.pick(3u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        buf.push(t.pick(256u64).to_u8())
+    }
+    // In modes 1 and 2, inject a valid magic/version prefix to exercise deep descriptor validation
+    if mode >= 1u64 && len >= 8u64 {
+        buf[0u64] = 88u8
+        buf[1u64] = 79u8
+        buf[2u64] = 82u8
+        buf[3u64] = 70u8
+        buf[4u64] = 1u8
+        buf[5u64] = (t.pick(4u64) + 1u64).to_u8()
+        buf[6u64] = 0u8
+        buf[7u64] = 0u8
+    }
+
+    let ok_count: u64 = 0u64
+    let r1: Result<Xor8, XorfError> = try Xor8.from_bytes(buf.view_of())
+    if r1 is .Ok(f) {
+        assert f.serialized_len() == len
+        let _ = f.contains_digest(0x1234u64)
+        ok_count += 1u64
+    }
+    let r2: Result<Xor16, XorfError> = try Xor16.from_bytes(buf.view_of())
+    if r2 is .Ok(f) {
+        assert f.serialized_len() == len
+        let _ = f.contains_digest(0x1234u64)
+        ok_count += 1u64
+    }
+    let r3: Result<BinaryFuse8, XorfError> = try BinaryFuse8.from_bytes(buf.view_of())
+    if r3 is .Ok(f) {
+        assert f.serialized_len() == len
+        let _ = f.contains_digest(0x1234u64)
+        ok_count += 1u64
+    }
+    let r4: Result<BinaryFuse16, XorfError> = try BinaryFuse16.from_bytes(buf.view_of())
+    if r4 is .Ok(f) {
+        assert f.serialized_len() == len
+        let _ = f.contains_digest(0x1234u64)
+        ok_count += 1u64
+    }
+    // Mutually exclusive kind tags mean at most one decoder can ever accept a byte slice
+    assert ok_count <= 1u64
+}

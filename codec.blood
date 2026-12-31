@@ -1,0 +1,274 @@
+/// Deterministic portable binary serialization and validated deserialization for all four
+/// filter types (`Xor8`, `Xor16`, `BinaryFuse8`, `BinaryFuse16`).
+///
+/// Wire format (little-endian):
+/// - Common 8-byte header: magic `"XORF"` (`0x58, 0x4f, 0x52, 0x46`), `version: u8 = 1`,
+///   `kind: u8` (`1=Xor8`, `2=Xor16`, `3=BinaryFuse8`, `4=BinaryFuse16`), `reserved: u16 = 0`.
+/// - `Xor8` / `Xor16`: `seed: u64`, `block_length: u64`, followed by `3 * block_length`
+///   fingerprints (`u8` or little-endian `u16`).
+/// - `BinaryFuse8` / `BinaryFuse16`: 20-byte `Descriptor` (`seed: u64`, `segment_length: u32`,
+///   `segment_length_mask: u32`, `segment_count_length: u32`), `fp_len: u32`, followed by
+///   `fp_len` fingerprints (`u8` or little-endian `u16`).
+///
+/// Every `to_bytes_into` method performs strictly 0 heap allocations. Every `from_bytes` method
+/// validates the header, exact byte length, and all structural descriptor invariants so a
+/// deserialized filter can never trap during lookup.
+namespace xorf
+
+priv const CODEC_VERSION: u8 = 1u8
+priv const KIND_XOR8: u8 = 1u8
+priv const KIND_XOR16: u8 = 2u8
+priv const KIND_BFUSE8: u8 = 3u8
+priv const KIND_BFUSE16: u8 = 4u8
+priv const XOR_HEADER_LEN: u64 = 24u64
+priv const BFUSE_HEADER_LEN: u64 = 32u64
+
+@inline
+priv fn write_common_header(mut out: [u8], kind: u8) {
+    out[0u64] = 88u8  // 'X'
+    out[1u64] = 79u8  // 'O'
+    out[2u64] = 82u8  // 'R'
+    out[3u64] = 70u8  // 'F'
+    out[4u64] = CODEC_VERSION
+    out[5u64] = kind
+    out[6u64] = 0u8
+    out[7u64] = 0u8
+}
+
+@inline
+priv fn check_common_header(data: [u8], expected_kind: u8, min_len: u64) fails { XorfError } {
+    if data.len() < min_len {
+        fail XorfError.InvalidFormat
+    }
+    if data[0u64] != 88u8 || data[1u64] != 79u8 || data[2u64] != 82u8 || data[3u64] != 70u8 {
+        fail XorfError.InvalidFormat
+    }
+    if data[4u64] != CODEC_VERSION || data[5u64] != expected_kind {
+        fail XorfError.InvalidFormat
+    }
+    if data[6u64] != 0u8 || data[7u64] != 0u8 {
+        fail XorfError.InvalidFormat
+    }
+}
+
+// ---------- Xor8 codec ----------
+
+/// Returns the exact byte length produced by `Xor8.to_bytes` / `Xor8.to_bytes_into`.
+@inline
+pub fn Xor8.serialized_len(f: Xor8) -> u64 {
+    XOR_HEADER_LEN + f.len()
+}
+
+/// Serializes `f` into `out[0..f.serialized_len()]` with strictly 0 heap allocations.
+pub fn Xor8.to_bytes_into(f: Xor8, mut out: [u8]) -> u64 fails { XorfError } {
+    let total: u64 = f.serialized_len()
+    if out.len() < total {
+        fail XorfError.BufferTooSmall
+    }
+    write_common_header(mut out, KIND_XOR8)
+    std.bytes.store_u64_le_slice(mut out, 8u64, f.seed())
+    std.bytes.store_u64_le_slice(mut out, 16u64, f.block_length())
+    let fps: [u8] = f.fingerprints()
+    for i in 0u64..fps.len() {
+        out[XOR_HEADER_LEN + i] = fps[i]
+    }
+    total
+}
+
+/// Serializes `f` into a newly allocated portable byte vector.
+pub fn Xor8.to_bytes(f: Xor8) -> Vec<u8> {
+    let total: u64 = f.serialized_len()
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let _ = f.to_bytes_into(mut buf.slice_mut(0u64, total)) ?? 0u64
+    buf
+}
+
+/// Deserializes and validates an `Xor8` filter from portable bytes.
+pub fn Xor8.from_bytes(data: [u8]) -> Xor8 fails { XorfError } {
+    check_common_header(data, KIND_XOR8, XOR_HEADER_LEN)?
+    let seed: u64 = std.bytes.load_u64_le(data, 8u64)
+    let block_length: u64 = std.bytes.load_u64_le(data, 16u64)
+    if block_length == 0u64 || block_length > MAX_XOR_BLOCK_LENGTH {
+        fail XorfError.InvalidDescriptor
+    }
+    let fp_len: u64 = block_length * 3u64
+    if data.len() != XOR_HEADER_LEN + fp_len {
+        fail XorfError.InvalidFormat
+    }
+    let fps: Vec<u8> = Vec.with_capacity<u8>(fp_len)
+    for i in 0u64..fp_len {
+        fps.push(data[XOR_HEADER_LEN + i])
+    }
+    Xor8.from_parts(seed, block_length, move fps)?
+}
+
+// ---------- Xor16 codec ----------
+
+/// Returns the exact byte length produced by `Xor16.to_bytes` / `Xor16.to_bytes_into`.
+@inline
+pub fn Xor16.serialized_len(f: Xor16) -> u64 {
+    XOR_HEADER_LEN + f.len() * 2u64
+}
+
+/// Serializes `f` into `out[0..f.serialized_len()]` with strictly 0 heap allocations.
+pub fn Xor16.to_bytes_into(f: Xor16, mut out: [u8]) -> u64 fails { XorfError } {
+    let total: u64 = f.serialized_len()
+    if out.len() < total {
+        fail XorfError.BufferTooSmall
+    }
+    write_common_header(mut out, KIND_XOR16)
+    std.bytes.store_u64_le_slice(mut out, 8u64, f.seed())
+    std.bytes.store_u64_le_slice(mut out, 16u64, f.block_length())
+    let fps: [u16] = f.fingerprints()
+    for i in 0u64..fps.len() {
+        std.bytes.store_u16_le_slice(mut out, XOR_HEADER_LEN + i * 2u64, fps[i])
+    }
+    total
+}
+
+/// Serializes `f` into a newly allocated portable byte vector.
+pub fn Xor16.to_bytes(f: Xor16) -> Vec<u8> {
+    let total: u64 = f.serialized_len()
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let _ = f.to_bytes_into(mut buf.slice_mut(0u64, total)) ?? 0u64
+    buf
+}
+
+/// Deserializes and validates an `Xor16` filter from portable bytes.
+pub fn Xor16.from_bytes(data: [u8]) -> Xor16 fails { XorfError } {
+    check_common_header(data, KIND_XOR16, XOR_HEADER_LEN)?
+    let seed: u64 = std.bytes.load_u64_le(data, 8u64)
+    let block_length: u64 = std.bytes.load_u64_le(data, 16u64)
+    if block_length == 0u64 || block_length > MAX_XOR_BLOCK_LENGTH {
+        fail XorfError.InvalidDescriptor
+    }
+    let fp_len: u64 = block_length * 3u64
+    if data.len() != XOR_HEADER_LEN + fp_len * 2u64 {
+        fail XorfError.InvalidFormat
+    }
+    let fps: Vec<u16> = Vec.with_capacity<u16>(fp_len)
+    for i in 0u64..fp_len {
+        fps.push(std.bytes.load_u16_le(data, XOR_HEADER_LEN + i * 2u64))
+    }
+    Xor16.from_parts(seed, block_length, move fps)?
+}
+
+// ---------- BinaryFuse8 codec ----------
+
+/// Returns the exact byte length produced by `BinaryFuse8.to_bytes` / `BinaryFuse8.to_bytes_into`.
+@inline
+pub fn BinaryFuse8.serialized_len(f: BinaryFuse8) -> u64 {
+    BFUSE_HEADER_LEN + f.len()
+}
+
+/// Serializes `f` into `out[0..f.serialized_len()]` with strictly 0 heap allocations.
+pub fn BinaryFuse8.to_bytes_into(f: BinaryFuse8, mut out: [u8]) -> u64 fails { XorfError } {
+    let total: u64 = f.serialized_len()
+    if out.len() < total {
+        fail XorfError.BufferTooSmall
+    }
+    let desc: Descriptor = f.descriptor()
+    write_common_header(mut out, KIND_BFUSE8)
+    std.bytes.store_u64_le_slice(mut out, 8u64, desc.seed)
+    std.bytes.store_u32_le_slice(mut out, 16u64, desc.segment_length)
+    std.bytes.store_u32_le_slice(mut out, 20u64, desc.segment_length_mask)
+    std.bytes.store_u32_le_slice(mut out, 24u64, desc.segment_count_length)
+    std.bytes.store_u32_le_slice(mut out, 28u64, f.len().to_u32())
+    let fps: [u8] = f.fingerprints()
+    for i in 0u64..fps.len() {
+        out[BFUSE_HEADER_LEN + i] = fps[i]
+    }
+    total
+}
+
+/// Serializes `f` into a newly allocated portable byte vector.
+pub fn BinaryFuse8.to_bytes(f: BinaryFuse8) -> Vec<u8> {
+    let total: u64 = f.serialized_len()
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let _ = f.to_bytes_into(mut buf.slice_mut(0u64, total)) ?? 0u64
+    buf
+}
+
+/// Deserializes and validates a `BinaryFuse8` filter from portable bytes.
+pub fn BinaryFuse8.from_bytes(data: [u8]) -> BinaryFuse8 fails { XorfError } {
+    check_common_header(data, KIND_BFUSE8, BFUSE_HEADER_LEN)?
+    let desc: Descriptor = Descriptor {
+        seed: std.bytes.load_u64_le(data, 8u64),
+        segment_length: std.bytes.load_u32_le(data, 16u64),
+        segment_length_mask: std.bytes.load_u32_le(data, 20u64),
+        segment_count_length: std.bytes.load_u32_le(data, 24u64),
+    }
+    validate_bfuse_descriptor_fields(desc)?
+    let fp_len: u64 = std.bytes.load_u32_le(data, 28u64).to_u64()
+    if fp_len != desc.expected_fingerprint_len() {
+        fail XorfError.InvalidDescriptor
+    }
+    if data.len() != BFUSE_HEADER_LEN + fp_len {
+        fail XorfError.InvalidFormat
+    }
+    let fps: Vec<u8> = Vec.with_capacity<u8>(fp_len)
+    for i in 0u64..fp_len {
+        fps.push(data[BFUSE_HEADER_LEN + i])
+    }
+    BinaryFuse8.from_parts(desc, move fps)?
+}
+
+// ---------- BinaryFuse16 codec ----------
+
+/// Returns the exact byte length produced by `BinaryFuse16.to_bytes` / `BinaryFuse16.to_bytes_into`.
+@inline
+pub fn BinaryFuse16.serialized_len(f: BinaryFuse16) -> u64 {
+    BFUSE_HEADER_LEN + f.len() * 2u64
+}
+
+/// Serializes `f` into `out[0..f.serialized_len()]` with strictly 0 heap allocations.
+pub fn BinaryFuse16.to_bytes_into(f: BinaryFuse16, mut out: [u8]) -> u64 fails { XorfError } {
+    let total: u64 = f.serialized_len()
+    if out.len() < total {
+        fail XorfError.BufferTooSmall
+    }
+    let desc: Descriptor = f.descriptor()
+    write_common_header(mut out, KIND_BFUSE16)
+    std.bytes.store_u64_le_slice(mut out, 8u64, desc.seed)
+    std.bytes.store_u32_le_slice(mut out, 16u64, desc.segment_length)
+    std.bytes.store_u32_le_slice(mut out, 20u64, desc.segment_length_mask)
+    std.bytes.store_u32_le_slice(mut out, 24u64, desc.segment_count_length)
+    std.bytes.store_u32_le_slice(mut out, 28u64, f.len().to_u32())
+    let fps: [u16] = f.fingerprints()
+    for i in 0u64..fps.len() {
+        std.bytes.store_u16_le_slice(mut out, BFUSE_HEADER_LEN + i * 2u64, fps[i])
+    }
+    total
+}
+
+/// Serializes `f` into a newly allocated portable byte vector.
+pub fn BinaryFuse16.to_bytes(f: BinaryFuse16) -> Vec<u8> {
+    let total: u64 = f.serialized_len()
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let _ = f.to_bytes_into(mut buf.slice_mut(0u64, total)) ?? 0u64
+    buf
+}
+
+/// Deserializes and validates a `BinaryFuse16` filter from portable bytes.
+pub fn BinaryFuse16.from_bytes(data: [u8]) -> BinaryFuse16 fails { XorfError } {
+    check_common_header(data, KIND_BFUSE16, BFUSE_HEADER_LEN)?
+    let desc: Descriptor = Descriptor {
+        seed: std.bytes.load_u64_le(data, 8u64),
+        segment_length: std.bytes.load_u32_le(data, 16u64),
+        segment_length_mask: std.bytes.load_u32_le(data, 20u64),
+        segment_count_length: std.bytes.load_u32_le(data, 24u64),
+    }
+    validate_bfuse_descriptor_fields(desc)?
+    let fp_len: u64 = std.bytes.load_u32_le(data, 28u64).to_u64()
+    if fp_len != desc.expected_fingerprint_len() {
+        fail XorfError.InvalidDescriptor
+    }
+    if data.len() != BFUSE_HEADER_LEN + fp_len * 2u64 {
+        fail XorfError.InvalidFormat
+    }
+    let fps: Vec<u16> = Vec.with_capacity<u16>(fp_len)
+    for i in 0u64..fp_len {
+        fps.push(std.bytes.load_u16_le(data, BFUSE_HEADER_LEN + i * 2u64))
+    }
+    BinaryFuse16.from_parts(desc, move fps)?
+}

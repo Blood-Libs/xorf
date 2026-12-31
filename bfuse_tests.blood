@@ -1,0 +1,226 @@
+/// Unit and upstream regression tests for `BinaryFuse8` and `BinaryFuse16`, including the
+/// exact `xorf 0.13.0` segment-length boundary fixture (`n = 11,515`, `state = 28909`),
+/// DMA descriptor round-trip, space savings vs `Xor8`/`Xor16`, and empirical FPR bounds.
+namespace xorf
+
+priv fn bfuse_gen_keys(count: u64, init_state: u64) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(count)
+    let st: u64 = init_state
+    for _ in 0u64..count {
+        keys.push(splitmix64(mut st))
+    }
+    keys
+}
+
+test "bfuse formula helpers match xorf 0.13.0 reference values" {
+    assert calculate_segment_length(3u32, 0u32) == 4u32
+    assert calculate_segment_length(3u32, 1u32) == 4u32
+    assert calculate_segment_length(3u32, 100u32) == 64u32
+    assert calculate_segment_length(3u32, 11_515u32) == 1024u32
+    assert calculate_segment_length(3u32, 1_000_000u32) == 8192u32
+    assert calculate_segment_length(4u32, 100u32) == 8u32
+    assert calculate_segment_length(99u32, 100u32) == 65536u32
+
+    assert calculate_size_factor(3u32, 0u32) == 1.125f64
+    assert calculate_size_factor(3u32, 1u32).is_infinite()
+    assert calculate_size_factor(3u32, 1_000_000u32) >= 1.124999f64
+    assert calculate_size_factor(3u32, 1_000_000u32) <= 1.125001f64
+    assert calculate_size_factor(4u32, 0u32) == 1.075f64
+    assert calculate_size_factor(99u32, 100u32) == 2.0f64
+}
+
+test "bfuse8 and bfuse16 construct with 0% false negatives across sizes 0..10_000" {
+    let sizes: [u64; 9] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 10u64, 100u64, 1_000u64]
+    for s_idx in 0u64..sizes.len() {
+        let n: u64 = sizes[s_idx]
+        let keys: Vec<u64> = bfuse_gen_keys(n, 0x200u64 + n)
+        let f8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+        let f16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys.view_of())?
+
+        assert f8.descriptor() == f16.descriptor()
+        assert f8.len() == f8.descriptor().expected_fingerprint_len()
+        assert f16.len() == f8.len()
+        assert !f8.is_empty()
+        assert !f16.is_empty()
+        assert contains_all(f8, keys.view_of())
+        assert contains_all(f16, keys.view_of())
+    }
+
+    // 10,000 keys: 0% FN, exact xorf capacity (12,800), and empirical FPR
+    let keys10k: Vec<u64> = bfuse_gen_keys(10_000u64, 0x55aa_1234u64)
+    let bf8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys10k.view_of())?
+    let bf16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys10k.view_of())?
+
+    assert contains_all(bf8, keys10k.view_of())
+    assert contains_all(bf16, keys10k.view_of())
+    assert bf8.len() == 12_800u64
+    assert bf16.len() == 12_800u64
+
+    let absent: Vec<u64> = bfuse_gen_keys(50_000u64, 0x7777_6666u64)
+    let fp8: u64 = bf8.count_digests(absent.view_of())
+    let fp16: u64 = bf16.count_digests(absent.view_of())
+    assert fp8 < 250u64
+    assert fp16 <= 2u64
+}
+
+test "bfuse8 and bfuse16 handle 50,000 unique keys and beat xor space" {
+    let keys: Vec<u64> = bfuse_gen_keys(50_000u64, 0xbeef_cafe_0002u64)
+    let bf8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+    let bf16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys.view_of())?
+    let x8: Xor8 = Xor8.from_digests(keys.view_of())?
+    let x16: Xor16 = Xor16.from_digests(keys.view_of())?
+
+    assert bf8.count_digests(keys.view_of()) == 50_000u64
+    assert bf16.count_digests(keys.view_of()) == 50_000u64
+    assert bf8.len() == 61_440u64
+    assert x8.len() == 61_530u64
+    assert bf8.len() < x8.len()
+    assert bf16.len() < x16.len()
+
+    // BinaryFuse8 beats Xor8 in bits-per-entry at 50k keys (9.8304 vs 9.8448 bpe)
+    let bpe8: f64 = bf8.len().to_f64() * 8.0f64 / 50_000.0f64
+    let bpe16: f64 = bf16.len().to_f64() * 16.0f64 / 50_000.0f64
+    let xor_bpe8: f64 = x8.len().to_f64() * 8.0f64 / 50_000.0f64
+    assert bpe8 < xor_bpe8
+    assert bpe8 < 9.84f64
+    assert bpe16 < 19.68f64
+}
+
+test "upstream boundary_size_construction: n=11,515 state=28909 uses halved segment_length=512" {
+    // Direct port of xorf 0.13.0 tests/boundary_size_construction.rs!
+    // First 11,515 splitmix64 outputs from state 28909 fail every default-geometry seed
+    // and must construct via the halved segment-length fallback (512).
+    let keys: Vec<u64> = bfuse_gen_keys(11_515u64, 28909u64)
+    assert keys.len() == 11_515u64
+
+    let f8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+    let f16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys.view_of())?
+
+    assert f8.segment_length() == 512u32
+    assert f8.segment_length_mask() == 511u32
+    assert f16.descriptor() == f8.descriptor()
+    assert f8.count_digests(keys.view_of()) == 11_515u64
+    assert f16.count_digests(keys.view_of()) == 11_515u64
+
+    // Shifted key space (delta = 1..=4) also constructs cleanly
+    let shifted: Vec<u64> = Vec.with_capacity<u64>(11_515u64)
+    for delta in 1u64..=4u64 {
+        shifted.clear()
+        for i in 0u64..keys.len() {
+            shifted.push(keys[i].wrapping_add(delta))
+        }
+        let sf: BinaryFuse8 = BinaryFuse8.try_from_digests(shifted.view_of())?
+        assert sf.contains_digest(shifted[0u64])
+        assert sf.contains_digest(shifted[11_514u64])
+    }
+}
+
+test "bfuse8 duplicate cancellation, unpeelable duplicate failure, and dedup helper" {
+    // BinaryFuse inline duplicate cancellation handles an isolated duplicate key
+    let pair_dup: [u64; 3] = [10u64, 20u64, 10u64]
+    let f_pair: BinaryFuse8 = BinaryFuse8.try_from_digests(pair_dup)?
+    assert f_pair.contains_digest(10u64)
+    assert f_pair.contains_digest(20u64)
+
+    // Interleaved duplicates (60 distinct keys repeated twice = 120 keys into 192 slots)
+    // collide across all 3 buckets and must fail cleanly without hanging.
+    let base: Vec<u64> = bfuse_gen_keys(60u64, 0x1337u64)
+    let dense_dups: Vec<u64> = Vec.with_capacity<u64>(120u64)
+    for i in 0u64..60u64 {
+        dense_dups.push(base[i])
+    }
+    for i in 0u64..60u64 {
+        dense_dups.push(base[i])
+    }
+    let r8: Result<BinaryFuse8, XorfError> = try BinaryFuse8.try_from_digests_with_limit(
+        dense_dups.view_of(),
+        DEFAULT_SEED_STATE,
+        32u64,
+    )
+    assert r8 is .Err(XorfError.ConstructionFailed)
+
+    // Dedup helper succeeds cleanly on arbitrary duplicates
+    let d8: BinaryFuse8 = BinaryFuse8.try_from_digests_dedup(dense_dups.view_of())?
+    assert contains_all(d8, base.view_of())
+}
+
+test "bfuse16 unpeelable duplicate failure and dedup helper" {
+    let base: Vec<u64> = bfuse_gen_keys(60u64, 0x1337u64)
+    let dense_dups: Vec<u64> = Vec.with_capacity<u64>(120u64)
+    for i in 0u64..60u64 {
+        dense_dups.push(base[i])
+    }
+    for i in 0u64..60u64 {
+        dense_dups.push(base[i])
+    }
+    let r16: Result<BinaryFuse16, XorfError> = try BinaryFuse16.try_from_digests_with_limit(
+        dense_dups.view_of(),
+        DEFAULT_SEED_STATE,
+        32u64,
+    )
+    assert r16 is .Err(XorfError.ConstructionFailed)
+
+    let d16: BinaryFuse16 = BinaryFuse16.try_from_digests_dedup(dense_dups.view_of())?
+    assert contains_all(d16, base.view_of())
+}
+
+test "bfuse DMA 20-byte descriptor round-trip and validation" {
+    let keys: Vec<u64> = bfuse_gen_keys(500u64, 0x3141_5926u64)
+    let f8: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+    let f16: BinaryFuse16 = BinaryFuse16.try_from_digests(keys.view_of())?
+
+    // Unaligned offset (out[1..21]) matching upstream test_dma_roundtrip
+    let buf: Vec<u8> = Vec.filled<u8>(DESCRIPTOR_DMA_LEN + 1u64, 0u8)
+    let written8: u64 = f8.dma_copy_descriptor_to(mut buf.slice_mut(1u64, DESCRIPTOR_DMA_LEN + 1u64))?
+    assert written8 == DESCRIPTOR_DMA_LEN
+
+    let parsed8: Descriptor = Descriptor.from_dma_bytes(buf.view_of()[1u64..DESCRIPTOR_DMA_LEN + 1u64])?
+    assert parsed8 == f8.descriptor()
+
+    let written16: u64 = f16.dma_copy_descriptor_to(mut buf.slice_mut(0u64, DESCRIPTOR_DMA_LEN))?
+    assert written16 == DESCRIPTOR_DMA_LEN
+    let parsed16: Descriptor = Descriptor.from_dma_bytes(buf.view_of()[0u64..DESCRIPTOR_DMA_LEN])?
+    assert parsed16 == f16.descriptor()
+
+    // Buffer too small rejected
+    let small: [u8; 19] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let r_small: Result<u64, XorfError> = try f8.dma_copy_descriptor_to(mut small)
+    assert r_small is .Err(XorfError.BufferTooSmall)
+
+    let r_parse_small: Result<Descriptor, XorfError> = try Descriptor.from_dma_bytes(small)
+    assert r_parse_small is .Err(XorfError.InvalidFormat)
+}
+
+test "bfuse deterministic seed reproducibility and byte/batch queries" {
+    let keys: Vec<u64> = bfuse_gen_keys(300u64, 0x0102_0304u64)
+    let f_def: BinaryFuse8 = BinaryFuse8.try_from_digests(keys.view_of())?
+    let f_one: BinaryFuse8 = BinaryFuse8.try_from_digests_with_seed(keys.view_of(), 1u64)?
+    let f_zero: BinaryFuse8 = BinaryFuse8.try_from_digests_with_seed(keys.view_of(), 0u64)?
+
+    assert f_def.descriptor() == f_one.descriptor()
+    let a: [u8] = f_def.fingerprints()
+    let b: [u8] = f_one.fingerprints()
+    assert a.len() == b.len()
+    for i in 0u64..a.len() {
+        assert a[i] == b[i]
+    }
+    assert f_zero.seed() != f_def.seed()
+    assert contains_all(f_zero, keys.view_of())
+
+    // Batch contains_many + bytes probe
+    let out: Vec<bool> = Vec.filled<bool>(300u64, false)
+    assert f_def.contains_many(keys.view_of(), mut out.slice_mut(0u64, 300u64)) == 300u64
+    for i in 0u64..300u64 {
+        assert out[i]
+    }
+
+    let msg: [u8; 4] = [120u8, 111u8, 114u8, 102u8]
+    let d: [u64; 1] = [hash_bytes(msg)]
+    let fb8: BinaryFuse8 = BinaryFuse8.try_from_digests(d)?
+    let fb16: BinaryFuse16 = BinaryFuse16.try_from_digests(d)?
+    assert fb8.contains_bytes(msg)
+    assert fb16.contains_bytes(msg)
+}

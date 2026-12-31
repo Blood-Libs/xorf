@@ -1,0 +1,110 @@
+# xorf
+
+Pure Blood (`v0.0.26`) port of [`xorf 0.13.0`](https://github.com/ayazhafiz/xorf): fast, compact static approximate membership filters (**`Xor8`**, **`Xor16`**, **`BinaryFuse8`**, and **`BinaryFuse16`**) with **bit-exact parity** to upstream `xorf 0.13.0`, zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, and freestanding `wasm32-unknown-unknown` compatibility.
+
+## Highlights
+
+- **Bit-exact upstream parity:** Matches `xorf 0.13.0` (`default-features = false, features = ["binary-fuse"]`) across SplitMix64 seed progression, MurmurHash3 `fmix64` (`murmur64` / `mixsplit`), Lemire fast-range reduction (`reduce` and `reduce64` via `std.u64.mul_hi`), peeling hypergraph construction, the `FastFilter/xorfilter#50` segment-length boundary fallback (`n = 11,515`), fingerprint layout, and 3-probe XOR membership lookup.
+- **Zero-allocation hot paths (`@budget(max_heap_allocs: 0)` proven):** `contains_digest`, `contains_bytes`, `contains_many`, `count_digests`, `to_bytes_into`, and `dma_copy_descriptor_to` perform **0 heap allocations** across all four filter types.
+- **Portable validated binary codec:** Deterministic little-endian `to_bytes`, `to_bytes_into`, and `from_bytes` with strict header, length, and descriptor invariant checks (power-of-two `segment_length`, exact mask, exact fingerprint count) so deserialized filters never trap on lookup.
+- **20-byte DMA descriptor compatibility:** `Descriptor.to_dma_bytes_into` and `Descriptor.from_dma_bytes` match `xorf 0.13.0`'s `DmaSerializable` layout byte-for-byte.
+- **100% pure Blood:** `caps: []`, `0 unsafe`, `0 extern service`, `std`-only.
+
+## Filter Comparison
+
+| Filter | Fingerprint Width | Typical Size (large sets) | Empirical FPR | False Negatives |
+|---|---|---|---|---|
+| `BinaryFuse8` | 8 bits | ~9.04 bits/key | < 0.4% (~2⁻⁸) | 0% |
+| `BinaryFuse16` | 16 bits | ~18.08 bits/key | < 0.002% (~2⁻¹⁶) | 0% |
+| `Xor8` | 8 bits | ~9.84 bits/key | < 0.4% (~2⁻⁸) | 0% |
+| `Xor16` | 16 bits | ~19.68 bits/key | < 0.002% (~2⁻¹⁶) | 0% |
+
+## Usage
+
+### Constructing & Querying Filters
+
+```blood
+let keys: [u64; 4] = [101u64, 202u64, 303u64, 404u64]
+
+// BinaryFuse8 (recommended for space efficiency)
+let bf: xorf.BinaryFuse8 = xorf.BinaryFuse8.try_from_digests(keys)?
+assert bf.contains_digest(202u64)
+
+// Xor16 (ultra-low <0.002% false positive rate)
+let xf: xorf.Xor16 = xorf.Xor16.from_digests(keys)?
+assert xf.contains_digest(404u64)
+
+// Deterministic custom seed
+let seeded: xorf.BinaryFuse8 = xorf.BinaryFuse8.try_from_digests_with_seed(keys, 42u64)?
+assert xorf.contains_all(seeded, keys)
+```
+
+### Handling Potential Duplicate Keys
+
+All filter constructors assume distinct keys (matching upstream `xorf`). Use `*_dedup` when the input slice may contain duplicates:
+
+```blood
+let raw: [u64; 5] = [7u64, 42u64, 7u64, 99u64, 42u64]
+let filter: xorf.BinaryFuse8 = xorf.BinaryFuse8.try_from_digests_dedup(raw)?
+assert filter.contains_digest(7u64)
+assert filter.contains_digest(42u64)
+assert filter.contains_digest(99u64)
+```
+
+### Byte-Slice Digesting & Zero-Allocation Batch Probes
+
+```blood
+let hello: [u8; 5] = [104u8, 101u8, 108u8, 108u8, 111u8]
+let digests: [u64; 1] = [xorf.hash_bytes(hello)]
+let filter: xorf.Xor8 = xorf.Xor8.from_digests(digests)?
+assert filter.contains_bytes(hello)
+
+let out: [bool; 1] = [false]
+let hits: u64 = filter.contains_many(digests, mut out)
+assert hits == 1u64 && out[0u64]
+```
+
+### Portable Serialization & Deserialization
+
+```blood
+let keys: [u64; 3] = [1u64, 2u64, 3u64]
+let filter: xorf.BinaryFuse16 = xorf.BinaryFuse16.try_from_digests(keys)?
+
+// Allocating convenience helper
+let wire: Vec<u8> = filter.to_bytes()
+let restored: xorf.BinaryFuse16 = xorf.BinaryFuse16.from_bytes(wire.view_of())?
+assert restored.descriptor() == filter.descriptor()
+assert xorf.contains_all(restored, keys)
+
+// Zero-allocation serialization into a preallocated buffer
+let buf: Vec<u8> = Vec.filled<u8>(filter.serialized_len(), 0u8)
+let written: u64 = filter.to_bytes_into(mut buf.slice_mut(0u64, filter.serialized_len()))?
+assert written == filter.serialized_len()
+```
+
+## Parity Coverage vs Upstream `xorf 0.13.0`
+
+| Feature / Component | Upstream `xorf 0.13.0` | Blood `xorf` (`v0.1.0`) | Notes |
+|---|---|---|---|
+| `BinaryFuse8` / `BinaryFuse16` | Yes | **Bit-exact** | Exact peeling, boundary fallback (`#50`), `Descriptor` |
+| `Xor8` / `Xor16` | Yes | **Bit-exact** | Exact block sizing, 3-queue peeling, fingerprints |
+| `splitmix64`, `murmur64`, `mixsplit`, `rotl64`, `reduce`, `reduce64`, `fingerprint` | Yes | **Bit-exact** | `reduce64` uses `std.u64.mul_hi` |
+| `Filter` trait & batch helpers | `Filter<u64>` | `Filter`, `contains_all`, `count_present`, `contains_many` | Zero-alloc hot paths |
+| DMA descriptor (`20` bytes LE) | `DmaSerializable` | `Descriptor.to_dma_bytes_into` / `from_dma_bytes` | Bit-exact 20-byte layout |
+| Portable binary codec | `serde` / `bincode` | Built-in validated `"XORF"` v1 LE codec | Zero external deps; zero-alloc `to_bytes_into` |
+| Deterministic byte-slice helper | `HashProxy` (arbitrary `Hasher`) | `hash_bytes` / `hash_bytes_with_keys` (SipHash-2-4) + `contains_bytes` | Zero-alloc, deterministic |
+| `BinaryFuse32` / `Xor32` | Yes | Planned | 8-bit & 16-bit cover primary memory/FPR tradeoffs |
+| Legacy `Fuse8` / `Fuse16` / `Fuse32` | Deprecated upstream | Omitted | Replaced by `BinaryFuse*` upstream |
+| `uniform-random` unused-slot fill | Optional (`rand`) | Omitted (`caps: []` determinism) | Zero-initialized unused slots match `default-features = false` |
+
+## Verification
+
+```sh
+blood check
+blood lint
+blood test --engine vm
+```
+
+## License & Credits
+
+Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for upstream `ayazhafiz/xorf` (`0.13.0`) and algorithmic attribution.

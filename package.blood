@@ -1,0 +1,12 @@
+/// Pure Blood port of `xorf 0.13.0`: Xor8, Xor16, BinaryFuse8, and BinaryFuse16 static
+/// approximate membership filters with bit-exact SplitMix64/MurmurHash3 mixing, Lemire
+/// fast-range reduction, peeling hypergraph construction, O(1) zero-allocation membership
+/// lookup, DMA descriptor compatibility, and portable binary serialization.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding
+/// `wasm32-unknown-unknown` compatible.
+Package {
+    name: "xorf"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

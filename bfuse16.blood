@@ -1,0 +1,197 @@
+/// `BinaryFuse16` static approximate membership filter (16-bit fingerprints, ~18.08 bits/key, <0.002% FPR).
+///
+/// Implements Graf & Lemire, "Binary Fuse Filters: Fast and Smaller Than Xor Filters" (JEA 2022),
+/// sharing the exact `xorf 0.13.0` peeling hypergraph construction and 20-byte DMA descriptor format.
+namespace xorf
+
+/// Static 16-bit Binary Fuse filter (~18.08 bits per key, <0.002% false-positive rate, 0% false negatives).
+pub struct BinaryFuse16 {
+    priv desc: Descriptor,
+    priv fps: Vec<u16>,
+}
+
+impl Filter for BinaryFuse16 {
+    @inline
+    fn contains_digest(f: Self, digest: u64) -> bool {
+        BinaryFuse16.contains_digest(f, digest)
+    }
+
+    @inline
+    fn len(f: Self) -> u64 {
+        f.fps.len()
+    }
+
+    @inline
+    fn is_empty(f: Self) -> bool {
+        f.fps.is_empty()
+    }
+}
+
+/// Attempts to construct a `BinaryFuse16` filter from 64-bit digests using `xorf 0.13.0`'s
+/// default deterministic seed sequence (`rng = 1`).
+pub fn BinaryFuse16.try_from_digests(digests: [u64]) -> BinaryFuse16 fails { XorfError } {
+    BinaryFuse16.try_from_digests_with_seed(digests, DEFAULT_SEED_STATE)?
+}
+
+/// Alias for `try_from_digests`.
+pub fn BinaryFuse16.from_digests(digests: [u64]) -> BinaryFuse16 fails { XorfError } {
+    BinaryFuse16.try_from_digests(digests)?
+}
+
+/// Attempts to construct a `BinaryFuse16` filter starting from an explicit SplitMix64 RNG state.
+pub fn BinaryFuse16.try_from_digests_with_seed(digests: [u64], initial_seed: u64) -> BinaryFuse16 fails { XorfError } {
+    BinaryFuse16.try_from_digests_with_limit(digests, initial_seed, DEFAULT_MAX_ITERATIONS)?
+}
+
+/// Attempts to construct a `BinaryFuse16` filter with explicit initial RNG state and retry limit.
+pub fn BinaryFuse16.try_from_digests_with_limit(
+    digests: [u64],
+    initial_seed: u64,
+    max_iters: u64,
+) -> BinaryFuse16 fails { XorfError } {
+    let plan: BfusePeelPlan = bfuse_build_plan(digests, initial_seed, max_iters)?
+    let desc: Descriptor = plan.descriptor
+    let fps: Vec<u16> = Vec.filled<u16>(plan.capacity, 0u16)
+
+    let i: u64 = plan.ultimate_size
+    while i > 0u64 {
+        i -= 1u64
+        let h: u64 = plan.reverse_order[i]
+        let xor2: u16 = fingerprint(h).to_u16()
+        let hi: u32 = std.u64.mul_hi(h, desc.segment_count_length.to_u64()).to_u32()
+        let p0: u64 = hi.to_u64()
+        let p1: u64 = ((hi + desc.segment_length) ^ ((h >> 18u64).to_u32() & desc.segment_length_mask)).to_u64()
+        let p2: u64 = ((hi + desc.segment_length + desc.segment_length) ^ (h.to_u32() & desc.segment_length_mask)).to_u64()
+        let found: u8 = plan.reverse_h[i]
+        if found == 0u8 {
+            fps[p0] = xor2 ^ fps[p1] ^ fps[p2]
+        } else if found == 1u8 {
+            fps[p1] = xor2 ^ fps[p2] ^ fps[p0]
+        } else {
+            fps[p2] = xor2 ^ fps[p0] ^ fps[p1]
+        }
+    }
+
+    BinaryFuse16 { desc: desc, fps: fps }
+}
+
+/// Sorts and deduplicates `digests` before constructing a `BinaryFuse16` filter.
+pub fn BinaryFuse16.try_from_digests_dedup(digests: [u64]) -> BinaryFuse16 fails { XorfError } {
+    let unique: Vec<u64> = dedup_digests(digests)
+    BinaryFuse16.try_from_digests(unique.view_of())?
+}
+
+/// Constructs a `BinaryFuse16` filter from validated raw components.
+pub fn BinaryFuse16.from_parts(descriptor: Descriptor, move fingerprints: Vec<u16>) -> BinaryFuse16 fails { XorfError } {
+    validate_bfuse_descriptor_fields(descriptor)?
+    if fingerprints.len() != descriptor.expected_fingerprint_len() {
+        fail XorfError.InvalidDescriptor
+    }
+    BinaryFuse16 { desc: descriptor, fps: fingerprints }
+}
+
+/// Probes whether `digest` is probably in the filter (0 heap allocations, 0% false negatives).
+@inline
+pub fn BinaryFuse16.contains_digest(f: BinaryFuse16, digest: u64) -> bool {
+    let h: u64 = mixsplit(digest, f.desc.seed)
+    let fp: u16 = fingerprint(h).to_u16()
+    let sl: u32 = f.desc.segment_length
+    let mask: u32 = f.desc.segment_length_mask
+    let h0: u32 = std.u64.mul_hi(h, f.desc.segment_count_length.to_u64()).to_u32()
+    let h1: u32 = (h0 + sl) ^ ((h >> 18u64).to_u32() & mask)
+    let h2: u32 = (h0 + sl + sl) ^ (h.to_u32() & mask)
+    let xor_val: u16 = fp ^ f.fps[h0.to_u64()] ^ f.fps[h1.to_u64()] ^ f.fps[h2.to_u64()]
+    xor_val == 0u16
+}
+
+/// Alias for `contains_digest` matching `xorf`'s `Filter::contains`.
+@inline
+pub fn BinaryFuse16.contains(f: BinaryFuse16, digest: u64) -> bool {
+    f.contains_digest(digest)
+}
+
+/// Hashes `data` with deterministic SipHash-2-4 and probes the filter (0 heap allocations).
+@inline
+pub fn BinaryFuse16.contains_bytes(f: BinaryFuse16, data: [u8]) -> bool {
+    f.contains_digest(hash_bytes(data))
+}
+
+/// Probes every digest in `digests`, writing each result into `out` and returning the match count.
+/// Strictly zero heap allocations.
+pub fn BinaryFuse16.contains_many(f: BinaryFuse16, digests: [u64], mut out: [bool]) -> u64 {
+    let n: u64 = std.num.min(digests.len(), out.len())
+    let hits: u64 = 0u64
+    for i in 0u64..n {
+        let hit: bool = f.contains_digest(digests[i])
+        out[i] = hit
+        if hit {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+/// Counts matching digests in `digests` with zero heap allocations.
+pub fn BinaryFuse16.count_digests(f: BinaryFuse16, digests: [u64]) -> u64 {
+    let hits: u64 = 0u64
+    for i in 0u64..digests.len() {
+        if f.contains_digest(digests[i]) {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+/// Returns the number of fingerprint entries stored in the filter.
+@inline
+pub fn BinaryFuse16.len(f: BinaryFuse16) -> u64 {
+    f.fps.len()
+}
+
+/// Returns `true` if the filter holds zero fingerprint entries.
+@inline
+pub fn BinaryFuse16.is_empty(f: BinaryFuse16) -> bool {
+    f.fps.is_empty()
+}
+
+/// Returns the winning hash seed chosen during construction.
+@inline
+pub fn BinaryFuse16.seed(f: BinaryFuse16) -> u64 {
+    f.desc.seed
+}
+
+/// Returns the power-of-two segment length.
+@inline
+pub fn BinaryFuse16.segment_length(f: BinaryFuse16) -> u32 {
+    f.desc.segment_length
+}
+
+/// Returns `segment_length - 1`.
+@inline
+pub fn BinaryFuse16.segment_length_mask(f: BinaryFuse16) -> u32 {
+    f.desc.segment_length_mask
+}
+
+/// Returns `segment_count * segment_length`.
+@inline
+pub fn BinaryFuse16.segment_count_length(f: BinaryFuse16) -> u32 {
+    f.desc.segment_count_length
+}
+
+/// Returns a copy of the filter's `Descriptor`.
+@inline
+pub fn BinaryFuse16.descriptor(f: BinaryFuse16) -> Descriptor {
+    f.desc
+}
+
+/// Returns a read-only view of the underlying 16-bit fingerprints.
+@inline
+pub fn BinaryFuse16.fingerprints(f: BinaryFuse16) -> [u16] {
+    f.fps.view_of()
+}
+
+/// Writes the 20-byte `xorf 0.13.0` DMA descriptor into `out[0..20]` with 0 heap allocations.
+@inline
+pub fn BinaryFuse16.dma_copy_descriptor_to(f: BinaryFuse16, mut out: [u8]) -> u64 fails { XorfError } {
+    f.desc.to_dma_bytes_into(mut out)?
+}

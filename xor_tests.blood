@@ -1,0 +1,160 @@
+/// Unit tests for hash primitives, `Xor8`, `Xor16`, `Filter` trait helpers, duplicate handling,
+/// deterministic seed reproducibility, bits-per-entry, and empirical false-positive rates.
+namespace xorf
+
+priv fn gen_keys(count: u64, init_state: u64) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(count)
+    let st: u64 = init_state
+    for _ in 0u64..count {
+        keys.push(splitmix64(mut st))
+    }
+    keys
+}
+
+test "hash primitives match xorf 0.13.0 and SipHash-2-4 specification" {
+    // SplitMix64 reference sequence from state = 0 and state = 1
+    let s0: u64 = 0u64
+    let r0: u64 = splitmix64(mut s0)
+    assert s0 == 0x9e37_79b9_7f4a_7c15u64
+    assert r0 == 0xe220_a839_7b1d_cdafu64
+
+    let s1: u64 = 1u64
+    let r1: u64 = splitmix64(mut s1)
+    assert s1 == 0x9e37_79b9_7f4a_7c16u64
+    assert r1 == 0x910a_2dec_8902_5cc1u64
+
+    // MurmurHash3 fmix64 exact values
+    assert murmur64(0u64) == 0u64
+    assert mix64(0u64) == 0u64
+    assert murmur64(1u64) == 0xb456_bcfc_34c2_cb2cu64
+    assert mixsplit(0u64, 1u64) == murmur64(1u64)
+    assert mix(0xffff_ffff_ffff_ffffu64, 2u64) == murmur64(1u64)
+
+    // rotl64, reduce, reduce64, fingerprint
+    assert rotl64(0x0123_4567_89ab_cdefu64, 0u64) == 0x0123_4567_89ab_cdefu64
+    assert rotl64(0x0123_4567_89ab_cdefu64, 16u64) == 0x4567_89ab_cdef_0123u64
+    assert reduce(0x8000_0000u32, 100u32) == 50u32
+    assert reduce(0xffff_ffffu32, 100u32) == 99u32
+    assert reduce64(0x8000_0000_0000_0000u64, 100u64) == 50u64
+    assert reduce64(0xffff_ffff_ffff_ffffu64, 100u64) == 99u64
+    assert fingerprint(0x1234_5678_9abc_def0u64) == (0x1234_5678_9abc_def0u64 ^ 0x1234_5678u64)
+
+    // Official Aumasson-Bernstein SipHash-2-4 test vector:
+    // k = 00 01 .. 0f (k0 = 0x0706050403020100, k1 = 0x0f0e0d0c0b0a0908), msg = 00 01 .. 0e (15 bytes)
+    let k0: u64 = 0x0706_0504_0302_0100u64
+    let k1: u64 = 0x0f0e_0d0c_0b0a_0908u64
+    let msg: [u8; 15] = [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
+    ]
+    assert hash_bytes_with_keys(msg, k0, k1) == 0xa129_ca61_49be_45e5u64
+    assert hash_bytes(msg) == hash_bytes_with_keys(msg, 0u64, 0u64)
+}
+
+test "xor8 and xor16 construct with 0% false negatives across sizes 0..10_000" {
+    let sizes: [u64; 6] = [0u64, 1u64, 2u64, 10u64, 100u64, 1_000u64]
+    for s_idx in 0u64..sizes.len() {
+        let n: u64 = sizes[s_idx]
+        let keys: Vec<u64> = gen_keys(n, 0x100u64 + n)
+        let f8: Xor8 = Xor8.from_digests(keys.view_of())?
+        let f16: Xor16 = Xor16.from_digests(keys.view_of())?
+
+        assert f8.len() == f8.block_length() * 3u64
+        assert f16.len() == f16.block_length() * 3u64
+        assert f8.seed() == f16.seed()
+        assert !f8.is_empty()
+        assert !f16.is_empty()
+
+        assert contains_all(f8, keys.view_of())
+        assert contains_all(f16, keys.view_of())
+        assert count_present(f8, keys.view_of()) == n
+        assert count_present(f16, keys.view_of()) == n
+    }
+
+    // 10,000 keys + bits-per-entry + empirical FPR checks
+    let keys10k: Vec<u64> = gen_keys(10_000u64, 0x1234_5678u64)
+    let f8: Xor8 = Xor8.from_digests(keys10k.view_of())?
+    let f16: Xor16 = Xor16.from_digests(keys10k.view_of())?
+
+    assert contains_all(f8, keys10k.view_of())
+    assert contains_all(f16, keys10k.view_of())
+
+    let bpe8: f64 = f8.len().to_f64() * 8.0f64 / 10_000.0f64
+    let bpe16: f64 = f16.len().to_f64() * 16.0f64 / 10_000.0f64
+    assert bpe8 < 10.0f64
+    assert bpe16 < 20.0f64
+
+    // 50,000 disjoint absent probes
+    let absent: Vec<u64> = gen_keys(50_000u64, 0x9999_8888u64)
+    let fp8: u64 = f8.count_digests(absent.view_of())
+    let fp16: u64 = f16.count_digests(absent.view_of())
+    // < 0.5% for Xor8 (< 250 / 50,000), < 0.005% for Xor16 (<= 2 / 50,000)
+    assert fp8 < 250u64
+    assert fp16 <= 2u64
+}
+
+test "xor8 and xor16 handle 50,000 unique keys with 0% false negatives" {
+    let keys: Vec<u64> = gen_keys(50_000u64, 0xfeed_face_0001u64)
+    let f8: Xor8 = Xor8.from_digests(keys.view_of())?
+    let f16: Xor16 = Xor16.from_digests(keys.view_of())?
+
+    assert f8.count_digests(keys.view_of()) == 50_000u64
+    assert f16.count_digests(keys.view_of()) == 50_000u64
+    assert f8.len().to_f64() * 8.0f64 / 50_000.0f64 < 9.95f64
+    assert f16.len().to_f64() * 16.0f64 / 50_000.0f64 < 19.9f64
+}
+
+test "xor8 and xor16 duplicate key handling and deduplication" {
+    let dup: [u64; 3] = [1u64, 2u64, 1u64]
+    let r8: Result<Xor8, XorfError> = try Xor8.from_digests(dup)
+    assert r8 is .Err(XorfError.ConstructionFailed)
+
+    let r16: Result<Xor16, XorfError> = try Xor16.from_digests(dup)
+    assert r16 is .Err(XorfError.ConstructionFailed)
+
+    let dup_many: [u64; 7] = [42u64, 7u64, 42u64, 99u64, 7u64, 1u64, 99u64]
+    let f8: Xor8 = Xor8.from_digests_dedup(dup_many)?
+    let f16: Xor16 = Xor16.from_digests_dedup(dup_many)?
+    assert contains_all(f8, dup_many)
+    assert contains_all(f16, dup_many)
+}
+
+test "xor8 and xor16 deterministic seed reproducibility and byte/batch queries" {
+    let keys: Vec<u64> = gen_keys(256u64, 0xabcd_ef01u64)
+
+    let a8: Xor8 = Xor8.from_digests(keys.view_of())?
+    let b8: Xor8 = Xor8.try_from_digests_with_seed(keys.view_of(), DEFAULT_SEED_STATE)?
+    let c8: Xor8 = Xor8.try_from_digests_with_seed(keys.view_of(), 0u64)?
+
+    assert a8.seed() == b8.seed()
+    assert a8.block_length() == b8.block_length()
+    assert a8.len() == b8.len()
+    let afp: [u8] = a8.fingerprints()
+    let bfp: [u8] = b8.fingerprints()
+    for i in 0u64..afp.len() {
+        assert afp[i] == bfp[i]
+    }
+    assert c8.seed() != a8.seed()
+    assert contains_all(c8, keys.view_of())
+
+    // Batch contains_many
+    let out: Vec<bool> = Vec.filled<bool>(256u64, false)
+    let hits: u64 = a8.contains_many(keys.view_of(), mut out.slice_mut(0u64, 256u64))
+    assert hits == 256u64
+    for i in 0u64..256u64 {
+        assert out[i]
+    }
+
+    // Byte-slice hashing helpers
+    let w1: [u8; 5] = [104u8, 101u8, 108u8, 108u8, 111u8]
+    let w2: [u8; 5] = [119u8, 111u8, 114u8, 108u8, 100u8]
+    let byte_digests: [u64; 2] = [hash_bytes(w1), hash_bytes(w2)]
+    let bf8: Xor8 = Xor8.from_digests(byte_digests)?
+    let bf16: Xor16 = Xor16.from_digests(byte_digests)?
+    assert bf8.contains_bytes(w1)
+    assert bf8.contains_bytes(w2)
+    assert bf16.contains_bytes(w1)
+    assert bf16.contains_bytes(w2)
+    assert contains_bytes_with(bf8, w1)
+    assert contains_bytes_with(bf16, w2)
+}
