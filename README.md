@@ -1,5 +1,9 @@
 # xorf
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/xorf@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) port of [`xorf 0.13.0`](https://github.com/ayazhafiz/xorf): fast, compact static approximate membership filters (**`Xor8`**, **`Xor16`**, **`BinaryFuse8`**, and **`BinaryFuse16`**) with **bit-exact parity** to upstream `xorf 0.13.0`, zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, and freestanding `wasm32-unknown-unknown` compatibility.
 
 ## Highlights
@@ -104,6 +108,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `xorf` 0.13.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4232930378483411550`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Workload — `339-xorf` (Blood `xorf` vs Rust `xorf = "=0.13.0"`)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 2.827 ms/call | 3.447 ms/call | **Blood 1.22× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 4680 KiB | 6420 KiB | -27% |
+| **Native ELF binary** (stripped release) | 168.7 KiB | 327.0 KiB | -48% |
+| **Release build time** (cold) | 5.0s | 7.6s | 1.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 5.154 ms/call | 4.008 ms/call | Rust 1.29× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 30.6 KiB / **11.1 KiB** | 47.1 KiB / 14.5 KiB | -23% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 18.9 KiB / **8.7 KiB** | 34.7 KiB / 15.0 KiB | -42% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0` (1.05s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.22× faster natively** (`2.827 ms` vs `3.447 ms`) and Rust leads **1.29×** in WASM32 (-42% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -27% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
