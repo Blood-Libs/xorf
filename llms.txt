@@ -1,0 +1,27 @@
+# xorf (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Xor8, Xor16, BinaryFuse8 & BinaryFuse16 static approximate membership filters: bit-exact SplitMix64 peeling, portable binary codec, @budget(max_heap_allocs: 0) lookups & xorf 0.13.0 parity
+
+- Version: v0.1.0
+- Package name: xorf
+- Install: `blood pkg add github:Blood-Libs/xorf@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Math, DSP & Stats
+- Repository: https://github.com/Blood-Libs/xorf
+- Docs: https://blood-libs.github.io/xorf/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 2.827 ms vs Rust 3.447 ms (1.22x Rust/Blood)
+- WASM32: Blood 5.154 ms vs Rust 4.008 ms
+- Native ELF: Blood 168.7 KiB vs Rust 327.0 KiB (-48%)
+- Peak RSS: Blood 4680 KiB vs Rust 6420 KiB (-27%)
+
+## Modules (6 source files, 2574 LOC, 18 pub fn)
+- `bfuse16.blood` (197 LOC, 0 pub fn, 1 pub types)
+- `bfuse8.blood` (575 LOC, 3 pub fn, 3 pub types)
+- `codec.blood` (274 LOC, 0 pub fn, 0 pub types)
+- `hash.blood` (253 LOC, 15 pub fn, 4 pub types)
+- `xor16.blood` (160 LOC, 0 pub fn, 1 pub types)
+- `xor8.blood` (350 LOC, 0 pub fn, 1 pub types)
