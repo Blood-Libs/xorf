@@ -1,8 +1,18 @@
 # xorf
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/xorf@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/xorf/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/xorf/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/xorf@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/xorf/](https://blood-libs.github.io/xorf/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 2.827 ms | 3.447 ms | **Blood 1.22× faster** |
+| WASM32 `Oz` gz | 8.7 KiB | 15.0 KiB | -42% |
+| Native ELF / RSS | 168.7 KiB / 4680 KiB | 327.0 KiB / 6420 KiB | -48% ELF |
+| LLVM Tests | 19/19 passed (1.05s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) port of [`xorf 0.13.0`](https://github.com/ayazhafiz/xorf): fast, compact static approximate membership filters (**`Xor8`**, **`Xor16`**, **`BinaryFuse8`**, and **`BinaryFuse16`**) with **bit-exact parity** to upstream `xorf 0.13.0`, zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, and freestanding `wasm32-unknown-unknown` compatibility.
 
