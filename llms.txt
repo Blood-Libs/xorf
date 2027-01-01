@@ -25,3 +25,6 @@
 - `hash.blood` (253 LOC, 15 pub fn, 4 pub types)
 - `xor16.blood` (160 LOC, 0 pub fn, 1 pub types)
 - `xor8.blood` (350 LOC, 0 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
